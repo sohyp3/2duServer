@@ -157,6 +157,12 @@ export function createStore(db: Database) {
         throw new HttpError(400, 'Invalid brief');
       id = date;
     }
+    // Agents send local times with offsets; store the canonical UTC form.
+    if (entity === 'todos' && typeof patch.datetime === 'string') {
+      const t = Date.parse(patch.datetime);
+      if (/^\d{4}-\d{2}-\d{2}T/.test(patch.datetime) && Number.isFinite(t))
+        patch = { ...patch, datetime: new Date(t).toISOString() };
+    }
     const now = new Date(
         Math.max(Date.now(), oldRow ? Date.parse(oldRow.updated_at) + 1 : 0)
       ).toISOString(),

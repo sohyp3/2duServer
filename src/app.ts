@@ -23,6 +23,9 @@ import { readPrefs, writePrefs } from './prefs';
 import { buildIcs } from './feed';
 import { pick, scoreCandidates } from './pick';
 import { HttpError, RateLimiter, readObject, exactFields } from './security';
+import { createSubscriptions } from './subscriptions';
+import type { Fetcher, Resolver } from './ics';
+import { handleRpc } from './mcp';
 
 const passwordOptions = {
   algorithm: 'argon2id',
@@ -39,7 +42,8 @@ const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const secret = () => randomBytes(32).toString('hex');
 export function createApp(
   path = loadConfig().databasePath,
-  options: Partial<Config> = {}
+  options: Partial<Config> = {},
+  deps: { resolve?: Resolver; fetcher?: Fetcher } = {}
 ) {
   const config = { ...loadConfig(), ...options };
   if (path !== ':memory:')
@@ -95,6 +99,15 @@ export function createApp(
   let activeAuth = 0;
   const store = createStore(db);
   const { merge, record } = store;
+  const subs = createSubscriptions(db, store, deps);
+  /** Busy times for booking: open tasks with a duration, plus outside-calendar events. */
+  const busyFor = (uid: string) => [
+    ...busyFromTodos(store.list(uid, 'todos')),
+    ...subs
+      .events(uid)
+      .filter((e) => !e.all_day)
+      .map((e) => ({ start: Date.parse(e.start), end: Date.parse(e.end) })),
+  ];
   async function fetch(req: Request, clientIP = 'local'): Promise<Response> {
     const origin = req.headers.get('origin');
     const headers: Record<string, string> = {
@@ -201,8 +214,59 @@ export function createApp(
           },
         });
       }
+      if (parts[0] === 'mcp' && parts.length === 1) {
+        if (req.method !== 'POST') {
+          headers['Allow'] = 'POST';
+          return send({ error: 'Use POST for MCP' }, 405);
+        }
+        const auth = req.headers.get('authorization') ?? '';
+        const key = /^Bearer ([a-f0-9]{64})$/.exec(auth)?.[1];
+        const owner = key
+          ? (db
+              .query('SELECT * FROM tokens WHERE hash=?')
+              .get(hash(key)) as any)
+          : null;
+        if (!owner || (owner.expires && owner.expires <= Date.now())) {
+          headers['WWW-Authenticate'] = 'Bearer realm="2du"';
+          return send(
+            {
+              error:
+                'Send Authorization: Bearer <key>. Create a key in 2du under Settings, Agents & keys.',
+            },
+            401
+          );
+        }
+        if (owner.scope === 'feed')
+          return send(
+            { error: 'A calendar feed key cannot be used by agents' },
+            403
+          );
+        const msg = await readObject(req, 1_000_000);
+        const api = async (method: string, path: string, payload?: unknown) => {
+          const r = await fetch(
+            new Request(new URL(path, url.origin), {
+              method,
+              headers: {
+                Authorization: auth,
+                ...(payload === undefined
+                  ? {}
+                  : { 'Content-Type': 'application/json' }),
+              },
+              body: payload === undefined ? undefined : JSON.stringify(payload),
+            }),
+            clientIP
+          );
+          return { status: r.status, body: await r.json() };
+        };
+        const out = await handleRpc(msg as any, owner.scope, {
+          api,
+          tz: readPrefs(db, owner.user_id).tz,
+        });
+        if (!out) return new Response(null, { status: 202, headers });
+        return send(out);
+      }
       const validRoute =
-        /^\/v1\/(?:auth\/(?:login|register)|account(?:\/password)?|session|sync|history|pick|prefs|brief|booking(?:\/[a-z0-9-]{3,40})?|public\/booking\/[a-z0-9-]{3,40}|agent\/booking(?:\/[a-z0-9-]{3,40})?|keys(?:\/[a-f0-9]{64})?|(?:todos|notes|calendars|goals|briefs|goal_categories)(?:\/[\w-]{1,128})?)$/.test(
+        /^\/v1\/(?:auth\/(?:login|register)|account(?:\/password)?|session|sync|history|pick|prefs|brief|booking(?:\/[a-z0-9-]{3,40})?|public\/booking\/[a-z0-9-]{3,40}|agent\/booking(?:\/[a-z0-9-]{3,40})?|keys(?:\/[a-f0-9]{64})?|events|subscriptions(?:\/[\w-]{1,128}(?:\/refresh)?)?|(?:todos|notes|calendars|goals|briefs|goal_categories)(?:\/[\w-]{1,128})?)$/.test(
           url.pathname
         );
       if (!validRoute) return send({ error: 'Not found' }, 404);
@@ -349,7 +413,7 @@ export function createApp(
         now: Date
       ) =>
         db.transaction(() => {
-          const busy = busyFromTodos(store.list(owner, 'todos'));
+          const busy = busyFor(owner);
           if (!isSlotFree(link, busy, now, start)) return false;
           const cal = store.get(owner, 'calendars', link.calendar_id)
             ? link.calendar_id
@@ -398,7 +462,7 @@ export function createApp(
           let from = url.searchParams.get('from') ?? today;
           if (!validFrom(from)) return send({ error: 'Invalid date' }, 400);
           if (from < today) from = today;
-          const busy = busyFromTodos(store.list(found.uid, 'todos'));
+          const busy = busyFor(found.uid);
           return send({
             title: found.link.title,
             duration_min: found.link.duration_min,
@@ -600,6 +664,7 @@ export function createApp(
                 'history',
                 'prefs',
                 'booking_links',
+                'subscriptions',
                 'tokens',
               ])
                 db.query(`DELETE FROM ${table} WHERE user_id=?`).run(uid);
@@ -805,13 +870,7 @@ export function createApp(
             url: bookingUrl(link.slug),
             from,
             days: +d,
-            slots: computeSlots(
-              link,
-              busyFromTodos(store.list(uid, 'todos')),
-              now,
-              from,
-              +d
-            ),
+            slots: computeSlots(link, busyFor(uid), now, from, +d),
           });
         }
         if (req.method === 'POST') {
@@ -951,6 +1010,40 @@ export function createApp(
           )
         );
       }
+      if (parts[1] === 'events') {
+        if (req.method !== 'GET') return send({ error: 'Not found' }, 404);
+        if (token.scope === 'add')
+          return send({ error: 'This key can only add tasks and notes' }, 403);
+        return send(
+          subs.events(uid, {
+            from: url.searchParams.get('from') ?? undefined,
+            to: url.searchParams.get('to') ?? undefined,
+            calendar_id: url.searchParams.get('calendar_id') ?? undefined,
+          })
+        );
+      }
+      if (parts[1] === 'subscriptions') {
+        const id = parts[2];
+        if (req.method === 'GET' && !id) return send(subs.list(uid));
+        if (token.scope !== 'session' && token.scope !== 'write')
+          return send({ error: 'Sign in to manage outside calendars' }, 403);
+        if (!requests.allow(`subs:${uid}`, 30, 3_600_000)) {
+          headers['Retry-After'] = '600';
+          return send({ error: 'Too many requests' }, 429);
+        }
+        if (req.method === 'POST' && !id) {
+          const b = await body();
+          exactFields(b, ['url', 'name', 'color']);
+          return send(await subs.create(uid, b), 201);
+        }
+        if (req.method === 'POST' && id && parts[3] === 'refresh')
+          return send(await subs.refreshNow(uid, id));
+        if (req.method === 'DELETE' && id && !parts[3]) {
+          subs.remove(uid, id);
+          return send({ ok: true });
+        }
+        return send({ error: 'Not found' }, 404);
+      }
       if (parts[1] === 'history' && token.scope !== 'session')
         return send({ error: 'Sign in to see history' }, 403);
       if (parts[1] === 'history' && req.method === 'GET')
@@ -1011,5 +1104,5 @@ export function createApp(
       return send({ error: 'Server error' }, 500);
     }
   }
-  return { fetch, db, config, store };
+  return { fetch, db, config, store, subs };
 }

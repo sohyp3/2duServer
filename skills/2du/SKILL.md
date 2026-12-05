@@ -1,11 +1,13 @@
 ---
 name: 2du
-description: Read and manage the user's personal tasks, notes, and calendars in 2du through its REST API. Use this whenever the user wants to add, find, complete, reschedule, or delete a task or todo; see what is on their schedule today or this week; capture a note or random thought; pull up a random note; organize calendars; or recover an overwritten or deleted 2du record. Use it even when they don't say "2du", for example "add this to my todos", "what do I have tomorrow", "note this down", or "move my dentist thing to Friday". Not for TODO comments in code or for working on the 2du server or app source.
+description: Read and manage the user's personal tasks, notes, calendars and outside (business) calendar events in 2du through its REST API. Use this whenever the user wants to add, find, complete, reschedule, or delete a task or todo; see what is on their schedule today or this week; capture a note or random thought; pull up a random note; organize calendars; or recover an overwritten or deleted 2du record. Use it even when they don't say "2du", for example "add this to my todos", "what do I have tomorrow", "note this down", or "move my dentist thing to Friday". Not for TODO comments in code or for working on the 2du server or app source.
 ---
 
 # 2du
 
 2du is the user's personal task and notes app. This skill works on their live account, so a mistake changes real data that syncs to their devices. Read before you write, and report what changed.
+
+If the `2du` MCP server is connected (tools like `get_agenda`, `add_task`), prefer those tools: they take local times and calendar names directly. Use this script when MCP isn't set up.
 
 ## Calling the API
 
@@ -27,7 +29,7 @@ Build bodies with `jq` when the text holds quotes or newlines, and pipe them in 
 jq -n --arg t "$title" --arg c "$markdown" '{title:$t,content:$c}' | $2du POST /v1/notes -
 ```
 
-The client reads the key from `TWODU_KEY`, then `~/.config/2du/key`. `TWODU_URL` overrides the default server, `https://2du.hyp3.cafe`. If no key is set, ask the user to create one in the app under **Settings → A key for your agent**, and to set it themselves rather than paste it into the chat. Keep the key out of everything you print or write: it has full access to the account's records. An `add` key can only create tasks and notes and list calendars and goals; anything else, including reading or editing tasks and notes, gets 403 `This key can only add tasks and notes`.
+The client reads the key from `TWODU_KEY`, then `~/.config/2du/key`. `TWODU_URL` overrides the default server, `https://2du.hyp3.cafe`. If no key is set, ask the user to create one in the app under **Settings → Agents & keys**, and to set it themselves rather than paste it into the chat. Keep the key out of everything you print or write: it has full access to the account's records. An `add` key can only create tasks and notes and list calendars and goals; anything else, including reading or editing tasks and notes, gets 403 `This key can only add tasks and notes`.
 
 ## Routes
 
@@ -44,6 +46,8 @@ The client reads the key from `TWODU_KEY`, then `~/.config/2du/key`. `TWODU_URL`
 | `/v1/goal_categories` | GET, POST |
 | `/v1/goal_categories/{id}` | GET, PATCH, DELETE |
 | `/v1/history` | GET: the newest 200 overwritten or deleted versions |
+| `/v1/events` | GET: events from outside calendars (`from`, `to`, `calendar_id`) |
+| `/v1/subscriptions` | GET: outside calendars (`.ics` links) and whether their last download worked |
 
 Lists return arrays with no pagination and no guaranteed order, so filter and sort them yourself. Single resources return objects. Errors look like `{"error":"message"}`.
 
@@ -61,6 +65,8 @@ Lists return arrays with no pagination and no guaranteed order, so filter and so
 
 **Goal:** `name` (required, max 200), `description` (string or null), `importance` (whole number 1-10, default 5), `weekly_target` (null or 1-100 tasks a week), `status` (`active`, `paused`, `done`), `category_id` (a goal category's ID, or null).
 
+**Event** (read-only, from an outside calendar such as the user's business Google Calendar): `id`, `calendar_id`, `title`, `start`, `end` (UTC), `all_day`, `location`, `description`. Events are not tasks: you can't edit them, and to put something on the user's schedule you add a task. When the user asks what's on their schedule, list tasks *and* events for the range. A calendar listed in `/v1/subscriptions` holds events, not tasks, so don't add tasks to it.
+
 **Goal category:** `name` (required, max 60), `color` (`#rrggbb`, default `#6c4dff`). Deleting one leaves its goals alone; a goal whose `category_id` matches no category counts as uncategorised.
 
 Synced records can also hold `0`/`1` for booleans and `medium`/`high` for priority. Leave those alone unless you are changing them.
@@ -69,8 +75,8 @@ Synced records can also hold `0`/`1` for booleans and `medium`/`high` for priori
 
 These all succeed or fail quietly, so check for them yourself.
 
-- **Timestamps must be exact.** `datetime` only accepts `YYYY-MM-DDTHH:mm:ss.sssZ`, in UTC with milliseconds. `2026-11-10T09:00:00Z` and `+03:00` offsets fail with the vague `Invalid task`.
-- **`from` and `to` need the same full format.** They compare as text, so `to=2026-11-10` silently drops every task on that day.
+- **Send `datetime` with an offset or `Z`.** `2026-11-10T09:00:00+03:00` works and is stored as UTC. A time without an offset is read as UTC, which is probably wrong.
+- **`from` and `to` must be full UTC `YYYY-MM-DDTHH:mm:ss.sssZ`.** They compare as text, so `to=2026-11-10` silently drops every task on that day.
 - **Bad filter values return `[]`, not an error.** A misspelled `status` looks like "nothing to do". Only trust an empty list if the filter values are valid.
 - **`calendar_id` and `parent_id` aren't checked.** A task with an unknown calendar is accepted, and may not show up where the user expects. Get real IDs from `GET /v1/calendars` first. The defaults `daily` and `work` exist only once a device has synced.
 - **`q` searches the raw record, including field names and IDs.** `q=priority` matches every task, and `q=pending` matches status values. Search for words from the user's own text, then check the matches.

@@ -29,7 +29,7 @@ if [ -z "$key" ] && [ -r "$key_file" ]; then
   key=$(tr -d '[:space:]' <"$key_file")
 fi
 if [ -z "$key" ]; then
-  echo "2du: no API key. Set TWODU_KEY or write one to $key_file (create it in the app: Settings -> A key for your agent)." >&2
+  echo "2du: no API key. Set TWODU_KEY or write one to $key_file (create it in the app: Settings -> Agents & keys)." >&2
   exit 2
 fi
 

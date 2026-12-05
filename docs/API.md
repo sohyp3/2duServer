@@ -1,8 +1,13 @@
 # Connect an AI agent
 
-No model provider is built into 2du. Bring your agent and give it an account-scoped REST key from **Settings → A key for your agent**. The key is displayed once. Choose read-only for browsing or read & write to create/edit/delete. Revoke a key in Settings at any time. Agent keys cannot create keys, authenticate devices, or access other accounts. A read & write key can delete data; give it only to agents you trust.
+No model provider is built into 2du. Bring your agent and give it an account-scoped key from **Settings → Agents & keys**. The key is displayed once. Revoke a key in Settings at any time. Agent keys cannot create keys, authenticate devices, or access other accounts. A read & write key can delete data; give it only to agents you trust.
 
-The API is the supported integration; it is not an MCP transport. An agent with HTTP tools can call it directly, or an MCP gateway can wrap these routes. The agent interacts with server data; offline device edits arrive at the next successful sync.
+There are two ways in:
+
+- **MCP** (recommended): any MCP client (Claude Code, Claude Desktop, Grok, Cursor, n8n…) connects to `https://<host>/mcp` with the key as a bearer token. See [MCP](#mcp).
+- **REST**: the routes below, for scripts and agents with plain HTTP tools.
+
+Either way the agent works on server data; offline device edits arrive at the next successful sync.
 
 Every request except health/login/register needs:
 
@@ -28,12 +33,16 @@ Content-Type: application/json
 | `/v1/pick` | GET | Weighted random answer to "what should I do now?" |
 | `/v1/briefs` | GET | Daily briefs, one per local date (`id` = `date`; fields `date`, `content` up to 20,000 chars). Written by the server; clients normally only read them |
 | `/v1/history` | GET | Latest 200 overwritten versions for recovery |
+| `/v1/events` | GET | Events from outside calendars (see [Outside calendars](#outside-calendars)) |
+| `/v1/subscriptions` | GET, POST | List or add outside calendars by `.ics` link |
+| `/v1/subscriptions/{calendar_id}` | DELETE | Remove an outside calendar |
+| `/v1/subscriptions/{calendar_id}/refresh` | POST | Download it again now |
 
 Lists return arrays; single resources return objects; errors return `{ "error": "message" }` with an appropriate HTTP status. IDs and UTC ISO timestamps are server-generated on create and cannot be patched. Unknown fields are rejected. PATCH only sends changed fields. DELETE creates a sync tombstone. Calendar deletion returns 409 while tasks reference it.
 
 All lists support `?q=text` and `?random=1`. Task lists additionally support `calendar_id`, `goal_id`, `status`, `from`, `to`. Date bounds are inclusive UTC ISO timestamps; encode query parameters. Omit bounds to inspect all tasks. Use calendar IDs from the calendar list. Local defaults use IDs `daily` and `work`, which appear after the first device sync.
 
-Task fields: `name` (required), `description` (nullable), `datetime` (canonical UTC ISO), `time_needed` (nonnegative integer minutes or null), `priority` (`urgent`, `moderate`, `low`), `status` (`pending`, `in_progress`, `completed`, `cancelled`), `calendar_id` (default `daily`), `goal_id` (nullable goal ID; a goal ID matching no goal is treated as no goal), `parent_id` (nullable task ID), `remind_me` (boolean; device-local scheduling limitation in ../README.md).
+Task fields: `name` (required), `description` (nullable), `datetime` (ISO 8601 with `Z` or an offset such as `+03:00`; stored and returned as canonical UTC ISO), `time_needed` (nonnegative integer minutes or null), `priority` (`urgent`, `moderate`, `low`), `status` (`pending`, `in_progress`, `completed`, `cancelled`), `calendar_id` (default `daily`), `goal_id` (nullable goal ID; a goal ID matching no goal is treated as no goal), `parent_id` (nullable task ID), `remind_me` (boolean; device-local scheduling limitation in ../README.md).
 
 Goal fields: `name` (required, up to 200), `description` (nullable), `importance` (integer 1-10, default 5), `weekly_target` (null or integer 1-100 completed tasks per week), `status` (`active`, `paused`, `done`), `category_id` (nullable goal category ID; a category ID matching no category is treated as uncategorised; optional, so older goal records without it still sync).
 
@@ -106,6 +115,50 @@ Keys are managed with a session token:
 - Filter: create the key with `calendar_ids` to include only those calendars. The feed is then named `2du (<calendar names>)`, otherwise `2du`.
 - Response: `text/calendar; charset=utf-8`, `Cache-Control: private, max-age=300`. Limited to 60 requests per key per hour (429).
 - A key that does not exist, is not a `feed` key, or has expired gets 404 `Not found`. Revoke the key with `DELETE /v1/keys/{id}` to stop the feed.
+
+## Outside calendars
+
+An outside calendar is any `.ics` / `webcal://` link: Google Calendar's "Secret address in iCal format", Outlook's "Publish calendar" ICS link, an iCloud public calendar, Calendly, a booking system and so on. 2du downloads it every 15 minutes and shows its events next to tasks. The events are read-only; they are not tasks and never sync back out.
+
+- `POST /v1/subscriptions` (`session` or `write`) takes `{url, name?, color?}`. `webcal://` is accepted. The server downloads the link first (10 s, 3 MB, public addresses only, at most 3 redirects) and returns 400 with the reason if it can't read it. On success it creates a calendar record (`name`, `color`) and returns 201 `{calendar_id, name, color, host, last_fetch, last_error, events}`. The link itself is a secret and is never returned; `host` is only its host name. Up to 10 per account; a link already added gets 409.
+- `GET /v1/subscriptions` (any key except `add`, `book`, `feed`) lists them in the same shape. `last_error` holds the reason the latest download failed, or null.
+- `POST /v1/subscriptions/{calendar_id}/refresh` downloads it now. `DELETE /v1/subscriptions/{calendar_id}` removes it and its calendar record (the calendar is kept if tasks were moved into it).
+- `GET /v1/events` (`session`, `read`, `write`) returns occurrences `[{id, calendar_id, title, start, end, all_day, location, description}]` sorted by `start`, from 60 days ago to 365 days ahead. Optional `from`, `to` (UTC ISO, overlap) and `calendar_id`. Recurring events (RRULE with DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH), EXDATE, moved occurrences and cancelled events are handled. All-day events start at midnight in the account's `tz` preference.
+- Timed events count as busy on booking links, so nobody can book over them.
+- Deleting the calendar record hides its events; remove the subscription to stop downloading.
+
+## MCP
+
+`POST /mcp` speaks the Model Context Protocol over Streamable HTTP (JSON responses, protocol `2025-06-18`; `GET` returns 405, which means no server-initiated stream). Authenticate every request with `Authorization: Bearer <key>`. Behind the reference nginx config it is `https://<host>/mcp`, and always `https://<host>/api/mcp`.
+
+Every tool calls the REST API with the same key, so the key's scope decides what the agent may do, and `tools/list` only shows the tools the key can use. Times go in and come out as the user's local time (`YYYY-MM-DD HH:mm`, from the account's `tz` preference, which the app sets on sign-in); ISO 8601 with an offset also works. Calendars and goals can be named instead of passing ids.
+
+| Tool | Keys | Does |
+|---|---|---|
+| `get_agenda` | session, read, write | Tasks plus outside-calendar events for a day or range |
+| `list_tasks` | session, read, write | Filter by day/range, status, calendar, words |
+| `add_task` | session, write, add | Create a task |
+| `update_task`, `complete_task`, `delete_task` | session, write | Change, finish or delete a task |
+| `list_calendars` | session, read, write, add | Calendars; `outside: true` marks an `.ics` mirror |
+| `list_events` | session, read, write | Outside-calendar events |
+| `list_notes`, `get_note` | session, read, write | Find and read notes |
+| `add_note` | session, write, add | Save a note |
+| `list_goals` | session, read, write, add | Goals with category |
+| `pick_task` | session, read, write | What to do next |
+| `list_booking_links`, `get_free_slots`, `book_slot` | session, book | Agent booking |
+
+Client setup:
+
+```sh
+# Claude Code
+claude mcp add --transport http 2du https://2du.hyp3.cafe/mcp --header "Authorization: Bearer YOUR_KEY"
+```
+
+```json
+// Any client with a JSON config (Claude Desktop via mcp-remote, Cursor, Grok, n8n MCP Client...)
+{ "mcpServers": { "2du": { "type": "http", "url": "https://2du.hyp3.cafe/mcp",
+  "headers": { "Authorization": "Bearer YOUR_KEY" } } } }
+```
 
 ## Standalone server limits
 

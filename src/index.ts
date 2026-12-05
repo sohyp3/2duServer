@@ -23,12 +23,24 @@ const server = Bun.serve({
   error: () => Response.json({ error: 'Server error' }, { status: 500 }),
 });
 const stopScheduler = startScheduler(app);
+// Outside calendars (.ics links) refresh every 15 minutes, a few at a time.
+let refreshing = false;
+const subsTimer = setInterval(() => {
+  if (refreshing) return;
+  refreshing = true;
+  app.subs
+    .refreshDue()
+    .catch(() => console.error('Calendar refresh failed'))
+    .finally(() => (refreshing = false));
+}, 60_000);
+subsTimer.unref();
 console.log(`2duServer listening on ${server.url}`);
 let stopping = false;
 async function shutdown() {
   if (stopping) return;
   stopping = true;
   stopScheduler();
+  clearInterval(subsTimer);
   const timeout = setTimeout(() => process.exit(1), 10_000);
   timeout.unref();
   await server.stop();
