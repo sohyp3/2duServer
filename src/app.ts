@@ -26,6 +26,8 @@ import { HttpError, RateLimiter, readObject, exactFields } from './security';
 import { createSubscriptions } from './subscriptions';
 import type { Fetcher, Resolver } from './ics';
 import { handleRpc } from './mcp';
+import { createChangesTable, listChanges, undoChange } from './changes';
+import { createFocus, createFocusTable } from './focus';
 
 const passwordOptions = {
   algorithm: 'argon2id',
@@ -34,7 +36,7 @@ const passwordOptions = {
 } as const;
 const dummyHash = Bun.password.hashSync(
   randomBytes(32).toString('hex'),
-  passwordOptions
+  passwordOptions,
 );
 const SESSION_MS = 90 * 86400000;
 const RENEW_AFTER_MS = 86400000;
@@ -43,7 +45,7 @@ const secret = () => randomBytes(32).toString('hex');
 export function createApp(
   path = loadConfig().databasePath,
   options: Partial<Config> = {},
-  deps: { resolve?: Resolver; fetcher?: Fetcher } = {}
+  deps: { resolve?: Resolver; fetcher?: Fetcher } = {},
 ) {
   const config = { ...loadConfig(), ...options };
   if (path !== ':memory:')
@@ -72,7 +74,7 @@ export function createApp(
   db.transaction(() => {
     const t = db
       .query(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tokens'"
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tokens'",
       )
       .get() as { sql: string } | null;
     if (t && !t.sql.includes("'feed'"))
@@ -93,12 +95,15 @@ export function createApp(
     db.exec(`CREATE INDEX IF NOT EXISTS records_rev ON records(user_id,rev);
       PRAGMA user_version=2;`);
   })();
+  createChangesTable(db);
+  createFocusTable(db);
   const allowed = config.allowedOrigins;
   const attempts = new RateLimiter();
   const requests = new RateLimiter();
   let activeAuth = 0;
   const store = createStore(db);
   const { merge, record } = store;
+  const focus = createFocus(db, store);
   const subs = createSubscriptions(db, store, deps);
   /** Busy times for booking: open tasks with a duration, plus outside-calendar events. */
   const busyFor = (uid: string) => [
@@ -192,7 +197,7 @@ export function createApp(
         )
           db.query('UPDATE tokens SET last_used=? WHERE hash=?').run(
             new Date().toISOString(),
-            tokenHash
+            tokenHash,
           );
         const calendarIds: string[] | undefined = feed.meta
           ? JSON.parse(feed.meta)?.calendar_ids
@@ -233,13 +238,13 @@ export function createApp(
               error:
                 'Send Authorization: Bearer <key>. Create a key in 2du under Settings, Agents & keys.',
             },
-            401
+            401,
           );
         }
         if (owner.scope === 'feed')
           return send(
             { error: 'A calendar feed key cannot be used by agents' },
-            403
+            403,
           );
         const msg = await readObject(req, 1_000_000);
         const api = async (method: string, path: string, payload?: unknown) => {
@@ -254,7 +259,7 @@ export function createApp(
               },
               body: payload === undefined ? undefined : JSON.stringify(payload),
             }),
-            clientIP
+            clientIP,
           );
           return { status: r.status, body: await r.json() };
         };
@@ -266,8 +271,8 @@ export function createApp(
         return send(out);
       }
       const validRoute =
-        /^\/v1\/(?:auth\/(?:login|register)|account(?:\/password)?|session|sync|history|pick|prefs|brief|booking(?:\/[a-z0-9-]{3,40})?|public\/booking\/[a-z0-9-]{3,40}|agent\/booking(?:\/[a-z0-9-]{3,40})?|keys(?:\/[a-f0-9]{64})?|events|subscriptions(?:\/[\w-]{1,128}(?:\/refresh)?)?|(?:todos|notes|calendars|goals|briefs|goal_categories)(?:\/[\w-]{1,128})?)$/.test(
-          url.pathname
+        /^\/v1\/(?:auth\/(?:login|register)|account(?:\/password)?|session|sync|history|pick|prefs|brief|booking(?:\/[a-z0-9-]{3,40})?|public\/booking\/[a-z0-9-]{3,40}|agent\/booking(?:\/[a-z0-9-]{3,40})?|keys(?:\/[a-f0-9]{64})?|events|changes(?:\/\d{1,12}\/undo)?|focus(?:\/(?:done|device))?|subscriptions(?:\/[\w-]{1,128}(?:\/refresh)?)?|(?:todos|notes|calendars|goals|briefs|goal_categories)(?:\/[\w-]{1,128})?)$/.test(
+          url.pathname,
         );
       if (!validRoute) return send({ error: 'Not found' }, 404);
       const body = () =>
@@ -277,13 +282,13 @@ export function createApp(
             ? 5_000_000
             : parts[1] === 'auth' || parts[1] === 'account'
               ? 8192
-              : 500_000
+              : 500_000,
         );
       if (parts[1] === 'auth' && req.method === 'POST') {
         if (parts[2] === 'register' && !config.allowRegistration)
           return send(
             { error: 'Registration is disabled on this server' },
-            403
+            403,
           );
         if (!attempts.allow(`ip:${clientIP}`, 30, 60000)) {
           headers['Retry-After'] = '60';
@@ -296,7 +301,7 @@ export function createApp(
               {
                 error: 'Too many sign-ups from this network. Try again later.',
               },
-              429
+              429,
             );
           }
           if (
@@ -321,21 +326,21 @@ export function createApp(
               error:
                 'Use a 3–64 character username and a password of at least 10 characters.',
             },
-            400
+            400,
           );
         const key = username.toLowerCase();
         if (!attempts.allow(`user:${key}`, 10, 900000)) {
           headers['Retry-After'] = '900';
           return send(
             { error: 'Too many attempts. Try again in 15 minutes.' },
-            429
+            429,
           );
         }
         if (activeAuth >= 4) {
           headers['Retry-After'] = '1';
           return send(
             { error: 'Authentication is busy. Try again shortly.' },
-            429
+            429,
           );
         }
         activeAuth++;
@@ -351,7 +356,7 @@ export function createApp(
             // Hash even for existing usernames to avoid a timing shortcut.
             const passwordHash = await Bun.password.hash(
               password,
-              passwordOptions
+              passwordOptions,
             );
             if (user) return send({ error: 'Username is unavailable' }, 409);
             const id = crypto.randomUUID();
@@ -364,31 +369,31 @@ export function createApp(
           } else {
             const valid = await Bun.password.verify(
               password,
-              user?.password ?? dummyHash
+              user?.password ?? dummyHash,
             );
             if (!user || !valid)
               return send({ error: 'Invalid username or password' }, 401);
           }
           db.query(
-            'DELETE FROM tokens WHERE expires IS NOT NULL AND expires<=?'
+            'DELETE FROM tokens WHERE expires IS NOT NULL AND expires<=?',
           ).run(Date.now());
           const count = db
             .query(
-              "SELECT COUNT(*) AS n FROM tokens WHERE user_id=? AND scope='session'"
+              "SELECT COUNT(*) AS n FROM tokens WHERE user_id=? AND scope='session'",
             )
             .get(user.id) as { n: number };
           if (count.n >= 100)
             return send({ error: 'Device session limit reached' }, 409);
           const token = secret();
           db.query(
-            'INSERT INTO tokens(hash,user_id,name,scope,expires,created_at) VALUES(?,?,?,?,?,?)'
+            'INSERT INTO tokens(hash,user_id,name,scope,expires,created_at) VALUES(?,?,?,?,?,?)',
           ).run(
             hash(token),
             user.id,
             'Device session',
             'session',
             Date.now() + SESSION_MS,
-            new Date().toISOString()
+            new Date().toISOString(),
           );
           return send({ token, username: key });
         } finally {
@@ -410,7 +415,7 @@ export function createApp(
         contact: string,
         note: string,
         via: string,
-        now: Date
+        now: Date,
       ) =>
         db.transaction(() => {
           const busy = busyFor(owner);
@@ -418,23 +423,29 @@ export function createApp(
           const cal = store.get(owner, 'calendars', link.calendar_id)
             ? link.calendar_id
             : 'daily';
-          store.save(owner, 'todos', null, {
-            name: `Meeting: ${name}`,
-            datetime: start,
-            time_needed: link.duration_min,
-            calendar_id: cal,
-            priority: 'moderate',
-            status: 'pending',
-            remind_me: true,
-            description: `Booked ${via}"${link.title}"\nContact: ${contact}${note ? `\n\n${note}` : ''}`,
-          });
+          store.save(
+            owner,
+            'todos',
+            null,
+            {
+              name: `Meeting: ${name}`,
+              datetime: start,
+              time_needed: link.duration_min,
+              calendar_id: cal,
+              priority: 'moderate',
+              status: 'pending',
+              remind_me: true,
+              description: `Booked ${via}"${link.title}"\nContact: ${contact}${note ? `\n\n${note}` : ''}`,
+            },
+            'Booking link',
+          );
           return true;
         })();
       const badGuest = (
         name: string,
         contact: string,
         note: string,
-        start: unknown
+        start: unknown,
       ) =>
         name.length < 1 ||
         name.length > 80 ||
@@ -488,7 +499,7 @@ export function createApp(
           if (
             Object.keys(b).length !== 5 ||
             ['start', 'name', 'contact', 'note', 'website'].some(
-              (k) => typeof b[k] !== 'string'
+              (k) => typeof b[k] !== 'string',
             )
           )
             return invalid();
@@ -505,7 +516,7 @@ export function createApp(
                 start: b.start,
                 duration_min: found.link.duration_min,
               },
-              201
+              201,
             );
           const { link, uid: owner } = found;
           const booked = placeBooking(
@@ -516,22 +527,22 @@ export function createApp(
             contact,
             note,
             'through ',
-            now
+            now,
           );
           if (!booked)
             return send(
               { error: 'That time was just taken. Pick another.' },
-              409
+              409,
             );
           return send(
             { ok: true, start: b.start, duration_min: link.duration_min },
-            201
+            201,
           );
         }
         return send({ error: 'Not found' }, 404);
       }
       const bearer = /^Bearer ([a-f0-9]{64})$/.exec(
-        req.headers.get('authorization') ?? ''
+        req.headers.get('authorization') ?? '',
       )?.[1];
       if (!bearer) return send({ error: 'Sign in again to sync' }, 401);
       const token = db
@@ -546,7 +557,7 @@ export function createApp(
       )
         db.query('UPDATE tokens SET expires=? WHERE hash=?').run(
           Date.now() + SESSION_MS,
-          hash(bearer)
+          hash(bearer),
         );
       // Record last use for keys, at most once an hour.
       if (
@@ -556,20 +567,22 @@ export function createApp(
       )
         db.query('UPDATE tokens SET last_used=? WHERE hash=?').run(
           new Date().toISOString(),
-          hash(bearer)
+          hash(bearer),
         );
       const uid = token.user_id;
+      /** Who the change log names. */
+      const actor = token.scope === 'session' ? 'app' : token.name;
       // A booking key sees free times on its owner's links and books them. Nothing else.
       if (token.scope === 'book' && parts[1] !== 'agent')
         return send(
           { error: 'This key can only see free times and make bookings' },
-          403
+          403,
         );
       // A feed key only works as a calendar feed link.
       if (token.scope === 'feed')
         return send(
           { error: 'This key only works as a calendar feed link' },
-          403
+          403,
         );
       // An add key creates tasks and notes, and lists calendars and goals.
       if (
@@ -616,7 +629,7 @@ export function createApp(
         )
           return send(
             { error: 'Use a password of at least 10 characters.' },
-            400
+            400,
           );
         const user = db
           .query('SELECT username,password FROM users WHERE id=?')
@@ -625,14 +638,14 @@ export function createApp(
           headers['Retry-After'] = '900';
           return send(
             { error: 'Too many attempts. Try again in 15 minutes.' },
-            429
+            429,
           );
         }
         if (activeAuth >= 4) {
           headers['Retry-After'] = '1';
           return send(
             { error: 'Authentication is busy. Try again shortly.' },
-            429
+            429,
           );
         }
         activeAuth++;
@@ -644,17 +657,17 @@ export function createApp(
                   ? 'Current password is wrong'
                   : 'Password is wrong',
               },
-              401
+              401,
             );
           if (changing) {
             const next = await Bun.password.hash(
               input.next as string,
-              passwordOptions
+              passwordOptions,
             );
             db.transaction(() => {
               db.query('UPDATE users SET password=? WHERE id=?').run(next, uid);
               db.query(
-                "DELETE FROM tokens WHERE user_id=? AND scope='session' AND hash!=?"
+                "DELETE FROM tokens WHERE user_id=? AND scope='session' AND hash!=?",
               ).run(uid, hash(bearer));
             })();
           } else
@@ -665,6 +678,8 @@ export function createApp(
                 'prefs',
                 'booking_links',
                 'subscriptions',
+                'changes',
+                'focus',
                 'tokens',
               ])
                 db.query(`DELETE FROM ${table} WHERE user_id=?`).run(uid);
@@ -682,10 +697,10 @@ export function createApp(
           return send(
             db
               .query(
-                "SELECT hash as id,name,scope,created_at,expires,last_used,meta FROM tokens WHERE user_id=? AND scope!='session'"
+                "SELECT hash as id,name,scope,created_at,expires,last_used,meta FROM tokens WHERE user_id=? AND scope!='session'",
               )
               .all(uid)
-              .map((r: any) => ({ ...r, meta: r.meta && JSON.parse(r.meta) }))
+              .map((r: any) => ({ ...r, meta: r.meta && JSON.parse(r.meta) })),
           );
         if (req.method === 'POST' && !parts[2]) {
           const b = await body();
@@ -695,7 +710,7 @@ export function createApp(
             !b.name.trim() ||
             b.name.length > 100 ||
             !['read', 'write', 'book', 'add', 'feed'].includes(
-              b.scope as string
+              b.scope as string,
             )
           )
             return send(
@@ -703,13 +718,13 @@ export function createApp(
                 error:
                   'Provide a key name and read, write, book, add or feed scope',
               },
-              400
+              400,
             );
           const days = b.expires_days;
           if (days != null && ![30, 90, 365].includes(days as number))
             return send(
               { error: 'expires_days must be 30, 90, 365 or null' },
-              400
+              400,
             );
           const ids = b.calendar_ids;
           if (
@@ -719,7 +734,7 @@ export function createApp(
               ids.length < 1 ||
               ids.length > 50 ||
               !ids.every(
-                (c) => typeof c === 'string' && /^[\w-]{1,128}$/.test(c)
+                (c) => typeof c === 'string' && /^[\w-]{1,128}$/.test(c),
               ))
           )
             return send(
@@ -727,21 +742,21 @@ export function createApp(
                 error:
                   'calendar_ids must be 1 to 50 calendar ids on a feed key',
               },
-              400
+              400,
             );
           const expires =
             days == null ? null : Date.now() + (days as number) * 86400000;
           const meta = ids === undefined ? null : { calendar_ids: ids };
           const count = db
             .query(
-              "SELECT COUNT(*) AS n FROM tokens WHERE user_id=? AND scope!='session'"
+              "SELECT COUNT(*) AS n FROM tokens WHERE user_id=? AND scope!='session'",
             )
             .get(uid) as { n: number };
           if (count.n >= 50)
             return send({ error: 'API key limit reached' }, 409);
           const key = secret();
           db.query(
-            'INSERT INTO tokens(hash,user_id,name,scope,expires,created_at,meta) VALUES(?,?,?,?,?,?,?)'
+            'INSERT INTO tokens(hash,user_id,name,scope,expires,created_at,meta) VALUES(?,?,?,?,?,?,?)',
           ).run(
             hash(key),
             uid,
@@ -749,16 +764,16 @@ export function createApp(
             b.scope,
             expires,
             new Date().toISOString(),
-            meta && JSON.stringify(meta)
+            meta && JSON.stringify(meta),
           );
           return send(
             { key, id: hash(key), name: b.name, scope: b.scope, expires, meta },
-            201
+            201,
           );
         }
         if (req.method === 'DELETE' && parts[2]) {
           db.query(
-            "DELETE FROM tokens WHERE hash=? AND user_id=? AND scope!='session'"
+            "DELETE FROM tokens WHERE hash=? AND user_id=? AND scope!='session'",
           ).run(parts[2], uid);
           return send({ ok: true });
         }
@@ -770,7 +785,7 @@ export function createApp(
               error:
                 'Sync requires a device session; agents use record endpoints',
             },
-            403
+            403,
           );
         const b = await body();
         exactFields(b, ['changes', 'since']);
@@ -782,18 +797,18 @@ export function createApp(
         const changes = b.changes.map(validateChange);
         if (
           changes.some(
-            (c: Change) => Date.parse(c.updated_at) > Date.now() + 300000
+            (c: Change) => Date.parse(c.updated_at) > Date.now() + 300000,
           )
         )
           return send(
             { error: 'Device clock is ahead. Correct it before syncing.' },
-            400
+            400,
           );
         merge(uid, changes);
         const cursor = (
           db
             .query(
-              'SELECT COALESCE(MAX(rev),0) AS rev FROM records WHERE user_id=?'
+              'SELECT COALESCE(MAX(rev),0) AS rev FROM records WHERE user_id=?',
             )
             .get(uid) as { rev: number }
         ).rev;
@@ -817,7 +832,7 @@ export function createApp(
         for (const c of changes) {
           const r = db
             .query(
-              'SELECT * FROM records WHERE user_id=? AND entity=? AND id=?'
+              'SELECT * FROM records WHERE user_id=? AND entity=? AND id=?',
             )
             .get(uid, c.entity, c.id);
           if (r) rows.set(key(c), r);
@@ -850,7 +865,7 @@ export function createApp(
                 duration_min: l.duration_min,
                 tz: l.tz,
                 url: bookingUrl(l.slug),
-              }))
+              })),
           );
         const found = slug ? getLink(db, slug) : null;
         if (!found || found.uid !== uid || !found.link.enabled)
@@ -884,10 +899,10 @@ export function createApp(
           const b = await readObject(req, 4096);
           const keysOk =
             Object.keys(b).every((k) =>
-              ['start', 'name', 'contact', 'note'].includes(k)
+              ['start', 'name', 'contact', 'note'].includes(k),
             ) &&
             ['start', 'name', 'contact'].every(
-              (k) => typeof b[k] === 'string'
+              (k) => typeof b[k] === 'string',
             ) &&
             (b.note === undefined || typeof b.note === 'string');
           const name = keysOk ? (b.name as string).trim() : '',
@@ -899,7 +914,7 @@ export function createApp(
                 error:
                   'Send {start, name, contact, note?}: start is a slot from GET, name 1-80 chars, contact 3-120, note up to 500',
               },
-              400
+              400,
             );
           if (
             !placeBooking(
@@ -910,7 +925,7 @@ export function createApp(
               contact,
               note,
               `by agent "${token.name}" through `,
-              now
+              now,
             )
           )
             return send(
@@ -918,19 +933,19 @@ export function createApp(
                 error:
                   'That time is not free. Fetch the slots and pick another.',
               },
-              409
+              409,
             );
           return send(
             {
               ok: true,
               start: b.start,
               end: new Date(
-                Date.parse(b.start as string) + link.duration_min * 60_000
+                Date.parse(b.start as string) + link.duration_min * 60_000,
               ).toISOString(),
               duration_min: link.duration_min,
               title: link.title,
             },
-            201
+            201,
           );
         }
         return send({ error: 'Not found' }, 404);
@@ -992,10 +1007,10 @@ export function createApp(
         if (ws) weekStart = new Date(ws);
         else {
           weekStart = new Date(
-            Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
           );
           weekStart = new Date(
-            weekStart.getTime() - ((now.getUTCDay() + 6) % 7) * 86_400_000
+            weekStart.getTime() - ((now.getUTCDay() + 6) % 7) * 86_400_000,
           );
         }
         return send(
@@ -1006,8 +1021,8 @@ export function createApp(
               now,
               weekStart,
               minutes: m === null ? null : +m,
-            })
-          )
+            }),
+          ),
         );
       }
       if (parts[1] === 'events') {
@@ -1019,7 +1034,7 @@ export function createApp(
             from: url.searchParams.get('from') ?? undefined,
             to: url.searchParams.get('to') ?? undefined,
             calendar_id: url.searchParams.get('calendar_id') ?? undefined,
-          })
+          }),
         );
       }
       if (parts[1] === 'subscriptions') {
@@ -1044,16 +1059,55 @@ export function createApp(
         }
         return send({ error: 'Not found' }, 404);
       }
+      if (parts[1] === 'changes') {
+        // Past versions stay out of read-only keys, like /v1/history.
+        if (token.scope !== 'session' && token.scope !== 'write')
+          return send({ error: 'Use a read & write key to see changes' }, 403);
+        if (req.method === 'GET' && !parts[2]) {
+          const limit = url.searchParams.get('limit') ?? '50';
+          if (!/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 200)
+            throw new HttpError(400, 'limit must be 1 to 200');
+          return send(
+            listChanges(db, uid, {
+              limit: +limit,
+              entity: url.searchParams.get('entity') ?? undefined,
+              record_id: url.searchParams.get('record_id') ?? undefined,
+            }),
+          );
+        }
+        if (req.method === 'POST' && parts[3] === 'undo')
+          return send(undoChange(db, store, uid, +parts[2], actor));
+        return send({ error: 'Not found' }, 404);
+      }
+      if (parts[1] === 'focus') {
+        if (req.method === 'GET' && !parts[2]) return send(focus.get(uid));
+        if (req.method === 'POST' && parts[2] === 'device') {
+          if (token.scope !== 'session')
+            return send({ error: 'Only the app can push its timer' }, 403);
+          return send(focus.fromDevice(uid, await body()));
+        }
+        if (req.method === 'POST' && parts[2] === 'done') {
+          exactFields(await body(), []);
+          return send(focus.done(uid, actor));
+        }
+        if (parts[2]) return send({ error: 'Not found' }, 404);
+        if (req.method === 'POST')
+          return send(focus.start(uid, await body(), actor));
+        if (req.method === 'PATCH')
+          return send(focus.adjust(uid, await body()));
+        if (req.method === 'DELETE') return send(focus.stop(uid, actor));
+        return send({ error: 'Not found' }, 404);
+      }
       if (parts[1] === 'history' && token.scope !== 'session')
         return send({ error: 'Sign in to see history' }, 403);
       if (parts[1] === 'history' && req.method === 'GET')
         return send(
           db
             .query(
-              'SELECT entity,id,data,updated_at,archived_at FROM history WHERE user_id=? ORDER BY archived_at DESC LIMIT 200'
+              'SELECT entity,id,data,updated_at,archived_at FROM history WHERE user_id=? ORDER BY archived_at DESC LIMIT 200',
             )
             .all(uid)
-            .map((r: any) => ({ ...r, data: r.data && JSON.parse(r.data) }))
+            .map((r: any) => ({ ...r, data: r.data && JSON.parse(r.data) })),
         );
       if (!entities.includes(parts[1] as Entity))
         return send({ error: 'Not found' }, 404);
@@ -1085,14 +1139,14 @@ export function createApp(
         return send(rows);
       }
       if (req.method === 'DELETE' && id) {
-        store.remove(uid, entity, id);
+        store.remove(uid, entity, id, actor);
         return send({ ok: true });
       }
       if ((req.method === 'POST' && !id) || (req.method === 'PATCH' && id)) {
         if (id && !store.get(uid, entity, id))
           return send({ error: 'Not found' }, 404);
         const b = await body();
-        const { data, created } = store.save(uid, entity, id || null, b);
+        const { data, created } = store.save(uid, entity, id || null, b, actor);
         return send(data, created ? 201 : 200);
       }
       return send({ error: 'Not found' }, 404);

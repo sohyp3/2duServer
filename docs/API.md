@@ -33,6 +33,9 @@ Content-Type: application/json
 | `/v1/pick` | GET | Weighted random answer to "what should I do now?" |
 | `/v1/briefs` | GET | Daily briefs, one per local date (`id` = `date`; fields `date`, `content` up to 20,000 chars). Written by the server; clients normally only read them |
 | `/v1/history` | GET | Latest 200 overwritten versions for recovery |
+| `/v1/focus` | GET, POST, PATCH, DELETE | The focus timer (see [Focus timer](#focus-timer)) |
+| `/v1/changes` | GET | Who changed what, before and after (see [Changes and undo](#changes-and-undo)) |
+| `/v1/changes/{id}/undo` | POST | Undo one change |
 | `/v1/events` | GET | Events from outside calendars (see [Outside calendars](#outside-calendars)) |
 | `/v1/subscriptions` | GET, POST | List or add outside calendars by `.ics` link |
 | `/v1/subscriptions/{calendar_id}` | DELETE | Remove an outside calendar |
@@ -95,8 +98,8 @@ Sign-up (`POST /v1/auth/register`) is limited to 5 per client IP per hour (429 `
 | Scope | Can do |
 |---|---|
 | `session` | A device sign-in. Everything, including sync, keys, history, prefs, booking links and brief records. Expires 90 days after last use. |
-| `read` | GET on records and `/v1/pick`. No history. |
-| `write` | Record CRUD and `POST /v1/brief`. Not `/v1/history` and not POST/PATCH/DELETE on `/v1/briefs`. |
+| `read` | GET on records, `/v1/pick` and `/v1/focus`. No history or changes. |
+| `write` | Record CRUD, the focus timer, `/v1/changes` with undo, and `POST /v1/brief`. Not `/v1/history` and not POST/PATCH/DELETE on `/v1/briefs`. |
 | `book` | Only `/v1/agent/*` (see Agent booking). |
 | `add` | Only `POST /v1/todos`, `POST /v1/notes`, `GET /v1/calendars` and `GET /v1/goals` (lists, no ids). 403 `This key can only add tasks and notes` otherwise. |
 | `feed` | A calendar feed link. Every `/v1` route returns 403 `This key only works as a calendar feed link`. |
@@ -115,6 +118,23 @@ Keys are managed with a session token:
 - Filter: create the key with `calendar_ids` to include only those calendars. The feed is then named `2du (<calendar names>)`, otherwise `2du`.
 - Response: `text/calendar; charset=utf-8`, `Cache-Control: private, max-age=300`. Limited to 60 requests per key per hour (429).
 - A key that does not exist, is not a `feed` key, or has expired gets 404 `Not found`. Revoke the key with `DELETE /v1/keys/{id}` to stop the feed.
+
+## Focus timer
+
+One timer per account, shared between the app and agents. `GET /v1/focus` (`session`, `read`, `write`) returns `{rev, session}`; `session` is null or `{todo_id, name, ends_at, minutes, prev_status}`. `rev` goes up with every change. The other routes need `session` or `write` and return the same shape:
+
+- `POST /v1/focus` `{todo_id, minutes?}` starts it (default: the task's `time_needed`, else 25) and marks the task in progress. A timer on another task is stopped first; starting the same task again changes nothing.
+- `PATCH /v1/focus` `{delta_minutes}` adds or removes minutes (-600 to 600). At least one minute stays.
+- `DELETE /v1/focus` stops it and puts the task's status back. `POST /v1/focus/done` `{}` completes the task.
+- `POST /v1/focus/device` `{session, changed_at}` (device sessions only) is how the app pushes a timer it changed itself. The later change wins.
+
+Finishing, cancelling or deleting the task any other way also ends the timer. 409 when no timer is running.
+
+## Changes and undo
+
+`GET /v1/changes` (`session`, `write`; optional `limit` 1-200, default 50, `entity`, `record_id`) lists the latest changes to tasks, notes, goals, goal categories and calendars, newest first: `{id, entity, record_id, name, action, by, at, fields: [{field, before, after}]}`. `action` is `created`, `updated` or `deleted`. `by` is `app` for a signed-in device, `Booking link`, or the name of the API key. The newest 300 per account are kept; sync batches of more than 200 records (a first upload, an import) are not listed.
+
+`POST /v1/changes/{id}/undo` puts back what that change replaced and returns the new change. 409 when the same fields were changed again since. Read-only keys can't see changes, because they include deleted content.
 
 ## Outside calendars
 
@@ -143,9 +163,16 @@ Every tool calls the REST API with the same key, so the key's scope decides what
 | `list_events` | session, read, write | Outside-calendar events |
 | `list_notes`, `get_note` | session, read, write | Find and read notes |
 | `add_note` | session, write, add | Save a note |
-| `list_goals` | session, read, write, add | Goals with category |
+| `update_note` | session, write | Change, pin or unpin a note |
+| `list_goals` | session, read, write, add | Goals with category and this week's progress |
+| `add_goal`, `update_goal`, `delete_goal` | session, write | Manage goals |
+| `get_focus` | session, read, write | The focus timer |
+| `start_focus`, `adjust_focus`, `stop_focus` | session, write | Control the focus timer |
+| `list_changes`, `undo_change` | session, write | See what changed, and undo it |
 | `pick_task` | session, read, write | What to do next |
 | `list_booking_links`, `get_free_slots`, `book_slot` | session, book | Agent booking |
+
+Tools carry the standard `readOnlyHint` and `destructiveHint` annotations, so a client can run reads on its own and ask before writes.
 
 Client setup:
 
@@ -159,6 +186,11 @@ claude mcp add --transport http 2du https://2du.hyp3.cafe/mcp --header "Authoriz
 { "mcpServers": { "2du": { "type": "http", "url": "https://2du.hyp3.cafe/mcp",
   "headers": { "Authorization": "Bearer YOUR_KEY" } } } }
 ```
+
+### fr5a
+
+- **The fr5a agent:** Apps → 2du, address `https://<host>/mcp`, and a read & write key as the token. Reads run on their own; changes wait for approval in fr5a's Inbox.
+- **The 2du extension for fr5a** (goals, focus timer, changes, agent) uses the same address and key.
 
 ## Standalone server limits
 

@@ -6,6 +6,7 @@ import {
   type Entity,
 } from './records';
 import { HttpError } from './security';
+import { logChange, MAX_LOGGED_BATCH, pruneChanges } from './changes';
 
 export type Row = Record<string, unknown>;
 
@@ -19,7 +20,9 @@ export interface ListFilters {
 }
 
 export function createStore(db: Database) {
-  const merge = db.transaction((uid: string, changes: Change[]) => {
+  /** `actor` is who made the change, for the change log: "app" or an agent key's name. */
+  const merge = db.transaction((uid: string, changes: Change[], actor = 'app') => {
+    const log = changes.length <= MAX_LOGGED_BATCH;
     let rev = (
       db
         .query('SELECT COALESCE(MAX(rev),0) AS rev FROM records WHERE user_id=?')
@@ -76,6 +79,8 @@ export function createStore(db: Database) {
           wins ? old.updated_at : c.updated_at,
           new Date().toISOString()
         );
+      if (wins && log)
+        logChange(db, uid, c.entity, c.id, old?.data ?? null, data, actor);
       if (wins)
         db.query(
           'INSERT OR REPLACE INTO records(user_id,entity,id,data,updated_at,rev) VALUES(?,?,?,?,?,?)'
@@ -84,6 +89,7 @@ export function createStore(db: Database) {
     db.query(
       'DELETE FROM history WHERE user_id=? AND rowid NOT IN (SELECT rowid FROM history WHERE user_id=? ORDER BY archived_at DESC, rowid DESC LIMIT 2000)'
     ).run(uid, uid);
+    if (log) pruneChanges(db, uid);
   });
   const record = (r: any): Change => ({
     entity: r.entity,
@@ -126,11 +132,51 @@ export function createStore(db: Database) {
     return row ? (JSON.parse(row.data) as Row) : null;
   }
 
+  /** A record the server has never seen is 'missing', a tombstone 'deleted'. */
+  function state(uid: string, entity: Entity, id: string) {
+    const row = db
+      .query('SELECT data FROM records WHERE user_id=? AND entity=? AND id=?')
+      .get(uid, entity, id) as { data: string | null } | null;
+    if (!row) return 'missing' as const;
+    return row.data ? (JSON.parse(row.data) as Row) : ('deleted' as const);
+  }
+
+  /** Brings a deleted record back as it was. */
+  function restore(
+    uid: string,
+    entity: Entity,
+    id: string,
+    data: Row,
+    actor?: string
+  ) {
+    const old = db
+      .query(
+        'SELECT updated_at FROM records WHERE user_id=? AND entity=? AND id=?'
+      )
+      .get(uid, entity, id) as { updated_at: string } | null;
+    const now = new Date(
+      Math.max(Date.now(), old ? Date.parse(old.updated_at) + 1 : 0)
+    ).toISOString();
+    merge(
+      uid,
+      [
+        validateChange({
+          entity,
+          id,
+          data: { ...data, updated_at: now },
+          updated_at: now,
+        }),
+      ],
+      actor
+    );
+  }
+
   function save(
     uid: string,
     entity: Entity,
     id: string | null,
-    patch: Row
+    patch: Row,
+    actor?: string
   ): { data: Row; created: boolean } {
     const created = !id;
     const oldRow = id
@@ -206,11 +252,16 @@ export function createStore(db: Database) {
       updated_at: now,
     };
     const change = validateChange({ entity, id: rid, data, updated_at: now });
-    merge(uid, [change]);
+    merge(uid, [change], actor);
     return { data, created };
   }
 
-  function remove(uid: string, entity: Entity, id: string): void {
+  function remove(
+    uid: string,
+    entity: Entity,
+    id: string,
+    actor?: string
+  ): void {
     const oldRow = liveRow(uid, entity, id);
     if (!oldRow) throw new HttpError(404, 'Not found');
     if (
@@ -234,8 +285,8 @@ export function createStore(db: Database) {
           Math.max(Date.now(), Date.parse(oldRow.updated_at) + 1)
         ).toISOString(),
       },
-    ]);
+    ], actor);
   }
 
-  return { merge, record, list, get, save, remove };
+  return { merge, record, list, get, state, save, restore, remove };
 }

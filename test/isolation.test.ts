@@ -303,6 +303,11 @@ const matrix: Cell[] = [
   // (and the server) give it to read and write keys only, not add keys.
   ["GET", "pick", undefined, R],
   ["GET", "prefs", undefined, S],
+  ["GET", "changes", undefined, W],
+  ["POST", "changes/999/undo", undefined, W],
+  ["GET", "focus", undefined, R],
+  ["POST", "focus", { todo_id: "unknown-id" }, W],
+  ["POST", "focus/device", { session: null, changed_at: "2026-01-01T00:00:00.000Z" }, S],
   ["PATCH", "prefs", { brief_lang: "en" }, S],
   ["GET", "keys", undefined, S],
   ["POST", "keys", { name: "matrix", scope: "read" }, S],
